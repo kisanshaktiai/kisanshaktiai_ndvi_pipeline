@@ -26,6 +26,15 @@ from dotenv import load_dotenv
 from config import LAND_PAGE_SIZE, MAX_LANDS_PER_RUN
 from logger import logger
 
+# 2026-11-19 crop-cycle gate. Satellite passes are fetched only for a land with a
+# crop in the field: lands.lifecycle_status in a crop-on-field state. The database
+# keeps that state in step with the crop schedule (new active schedule -> CROP_ACTIVE;
+# harvest confirmed, schedule closed/cancelled, or the daily crop-cycle close after
+# the harvest window -> AVAILABLE). A released land is skipped (no cost, no fallow
+# readings); it is picked up again on the first run after the farmer adds a crop.
+# Same rule as SQL public.land_has_active_crop_cycle and the farmer app.
+CROP_ON_FIELD_LIFECYCLES = ["CROP_ACTIVE", "READY_FOR_HARVEST", "WAITING_HARVEST_CONFIRMATION"]
+
 load_dotenv()
 
 SUPABASE_URL = os.getenv("SUPABASE_URL")
@@ -145,6 +154,7 @@ def iter_lands(tenant_id: Optional[str] = None) -> Iterator[Dict]:
                      "last_sowing_date, das, ndvi_thumbnail_url")
              .eq("is_active", True)
              .is_("deleted_at", None)
+             .in_("lifecycle_status", CROP_ON_FIELD_LIFECYCLES)
              .order("id")
              .range(offset, offset + LAND_PAGE_SIZE - 1))
 
@@ -174,7 +184,8 @@ def iter_lands(tenant_id: Optional[str] = None) -> Iterator[Dict]:
 
 def count_eligible_lands(tenant_id: Optional[str] = None) -> int:
     q = (supabase.table("lands").select("id", count="exact")
-         .eq("is_active", True).is_("deleted_at", None).limit(1))
+         .eq("is_active", True).is_("deleted_at", None)
+         .in_("lifecycle_status", CROP_ON_FIELD_LIFECYCLES).limit(1))
     if tenant_id:
         q = q.eq("tenant_id", tenant_id)
     return q.execute().count or 0
@@ -631,6 +642,7 @@ def iter_land_keys(tenant_id: Optional[str] = None, page_size: int = 1000) -> It
         q = (supabase.table("lands")
              .select("id, tenant_id, tile_id, mgrs_tile_id, center_lat, center_lon")
              .eq("is_active", True).is_("deleted_at", None)
+             .in_("lifecycle_status", CROP_ON_FIELD_LIFECYCLES)
              .order("id").limit(page_size))
         if tenant_id:
             q = q.eq("tenant_id", tenant_id)
@@ -661,6 +673,7 @@ def fetch_lands_by_ids(ids: List[str]) -> List[Dict]:
             res = with_retry(
                 lambda: supabase.table("lands").select(_LAND_FULL_COLUMNS)
                     .in_("id", chunk).eq("is_active", True).is_("deleted_at", None)
+                    .in_("lifecycle_status", CROP_ON_FIELD_LIFECYCLES)
                     .order("id").execute(),
                 what=f"land rows ({len(chunk)})", attempts=3)
             out.extend(res.data or [])
