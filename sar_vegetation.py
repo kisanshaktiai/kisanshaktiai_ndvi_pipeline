@@ -29,7 +29,21 @@ it appropriately and never confuse a radar proxy for an optical measurement.
 """
 
 import numpy as np
-from config import EPS, S1_MIN_VALID_PIXELS
+from config import S1_MIN_VALID_PIXELS
+
+
+# radar-gamma0 fix (2026-12-07): the old guard ADDED EPS = 1e-6 to every
+# denominator and to every mean before log10. Real gamma0 over a field is
+# ~1e-3..1, so a fixed additive term is a bias, not a guard (it was ~10-100 %
+# of the wrongly scaled values the radar read produced). VV and VH are masked
+# to finite values > 0 below, so a valid denominator or mean is never 0; the
+# guards here only turn an impossible 0 into "no value" and change nothing else.
+def _safe_div(num, den):
+    return num / np.where(den > 0, den, np.nan)
+
+
+def _db(x):
+    return round(float(10.0 * np.log10(x)), 3) if (np.isfinite(x) and x > 0) else None
 
 
 def rvi_from_gamma0(vv: np.ndarray, vh: np.ndarray,
@@ -46,11 +60,11 @@ def rvi_from_gamma0(vv: np.ndarray, vh: np.ndarray,
     vv = np.where(np.isfinite(vv) & (vv > 0), vv, np.nan)
     vh = np.where(np.isfinite(vh) & (vh > 0), vh, np.nan)
 
-    rvi = 4.0 * vh / (vv + vh + EPS)
+    rvi = _safe_div(4.0 * vh, vv + vh)
     rvi = np.clip(rvi, 0.0, 2.0)
 
     # Cross-pol ratio: complementary structure/moisture signal
-    cr = vh / (vv + EPS)
+    cr = _safe_div(vh, vv)
 
     valid = np.isfinite(rvi) & np.isfinite(cr)
     if weights is not None:
@@ -75,9 +89,9 @@ def rvi_from_gamma0(vv: np.ndarray, vh: np.ndarray,
     return {
         "rvi_mean": round(m_rvi, 4),
         "rvi_std": round(wstd, 4),
-        "cross_ratio_db": round(float(10.0 * np.log10(wmean(cr) + EPS)), 3),
-        "vv_db_mean": round(float(10.0 * np.log10(wmean(vv) + EPS)), 3),
-        "vh_db_mean": round(float(10.0 * np.log10(wmean(vh) + EPS)), 3),
+        "cross_ratio_db": _db(wmean(cr)),
+        "vv_db_mean": _db(wmean(vv)),
+        "vh_db_mean": _db(wmean(vh)),
         "valid_pixels": n,
         "epc": round(epc, 4),
         "rvi_array": rvi,

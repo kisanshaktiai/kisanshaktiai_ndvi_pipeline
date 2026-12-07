@@ -6,6 +6,11 @@ reference grid. Spectral values are converted to surface reflectance using
 STAC raster:bands semantics: physical_value = raw * scale + offset. When
 raster metadata are absent, Sentinel-2 processing-baseline >= 04.00 falls
 back to the ESA BOA_ADD_OFFSET representation: (DN - 1000) / 10000.
+
+Sentinel-1 RTC bands are NOT reflectance. They are already calibrated linear
+gamma0 (raster:bands declares no scale), so they take the radar conversion
+(to_gamma0) - same read, same coverage, nodata and reprojection, different
+value conversion only (radar-gamma0 fix, 2026-12-07).
 """
 
 import numpy as np
@@ -263,18 +268,51 @@ def to_reflectance(data: np.ndarray, item, band_key: str) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
+# RADAR VALUES  (radar-gamma0 fix, 2026-12-07)
+# ---------------------------------------------------------------------------
+def to_gamma0(data: np.ndarray) -> np.ndarray:
+    """Sentinel-1 RTC VV/VH as linear-power gamma0, unchanged.
+
+    Found 2026-12-07: radar bands went through to_reflectance(), which applied
+    the Sentinel-2 default scale 1/10000 (the RTC asset has raster:bands with
+    no scale) - a field of true VV 0.1 (-10 dB) was stored as -49.6 dB and the
+    RVI came out ~8 % low. The RTC values are already calibrated gamma0, so no
+    scale, no offset and no reflectance ceiling (gamma0 > 1.2 is real on
+    double-bounce targets). Only non-finite and <= 0 values are masked; nodata
+    is masked by the caller exactly as for optical bands."""
+    if np.ma.isMaskedArray(data):
+        arr = np.ma.filled(data.astype("float32"), np.nan)
+        arr[np.ma.getmaskarray(data)] = np.nan
+    else:
+        arr = np.array(data, dtype="float32")
+    arr[~np.isfinite(arr) | (arr <= 0.0)] = np.nan
+    return arr
+
+
+def band_values(data: np.ndarray, item, band_key: str, radar: bool = False) -> np.ndarray:
+    """The ONE place that turns raw band values into physical values, used by
+    read_band and tile_reader.subset_band alike: optical -> reflectance,
+    radar -> linear gamma0. Everything else in the read is shared."""
+    if radar:
+        return to_gamma0(data)
+    return to_reflectance(data, item, band_key)
+
+
+# ---------------------------------------------------------------------------
 # BAND READ
 # ---------------------------------------------------------------------------
-def read_band(item, band_key: str, geometry, reference=None, categorical=False):
+def read_band(item, band_key: str, geometry, reference=None, categorical=False,
+              radar=False):
     """Every remote Sentinel-2 raster read in the pipeline goes through here -
     processor, parcel context, water layers and the block-path fallback. So
     this is the one place where counting is COMPLETE by construction: the
     canary's raster_reads and throttling counters cannot miss a stage.
-    (release-audit finding: counters in individual stages undercounted.)"""
+    (release-audit finding: counters in individual stages undercounted.)
+    radar=True: Sentinel-1 VV/VH, returned as linear gamma0 (band_values)."""
     from resource_budget import COUNTERS
     try:
         out = _read_band_impl(item, band_key, geometry, reference=reference,
-                              categorical=categorical)
+                              categorical=categorical, radar=radar)
     except Exception as exc:
         COUNTERS.classify_read_error(exc)
         raise
@@ -282,7 +320,8 @@ def read_band(item, band_key: str, geometry, reference=None, categorical=False):
     return out
 
 
-def _read_band_impl(item, band_key: str, geometry, reference=None, categorical=False):
+def _read_band_impl(item, band_key: str, geometry, reference=None, categorical=False,
+                    radar=False):
     """Read a band clipped to geometry and optionally reproject to reference."""
     asset = item.assets[band_key]
 
@@ -321,7 +360,7 @@ def _read_band_impl(item, band_key: str, geometry, reference=None, categorical=F
             if CLOUD_DILATION_PX > 0:
                 arr = dilate_scl(arr, native_res_m=abs(src.res[0]))
         else:
-            arr = to_reflectance(data, item, band_key)
+            arr = band_values(data, item, band_key, radar=radar)
             arr[~inside] = np.nan
 
         if reference is None:

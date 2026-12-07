@@ -18,8 +18,9 @@ ACCURACY IS THE BINDING CONSTRAINT
 ----------------------------------
 `subset_band` reproduces `raster_utils.read_band` step for step on the slice:
 the same rasterio window rounding, the same all_touched rasterisation, the same
-`coverage_fractions`, the same nodata handling, the same `to_reflectance`, the
-same SCL dilation, and the same reference-grid reprojection. It returns the
+`coverage_fractions`, the same nodata handling, the same value conversion
+(`raster_utils.band_values`: reflectance for optical, linear gamma0 for radar),
+the same SCL dilation, and the same reference-grid reprojection. It returns the
 same 4-tuple. `tests/test_tile_reader.py` asserts array-for-array equality
 against `read_band` on synthetic rasters, including the coverage fractions that
 EPC and purity are derived from.
@@ -52,7 +53,7 @@ from shapely.ops import unary_union
 from config import CLOUD_DILATION_PX
 from logger import logger
 from raster_utils import (coverage_fractions, dilate_scl, reproject_geometry,
-                          source_crs, to_reflectance)
+                          source_crs, band_values)
 from resource_budget import RASTER_CACHE, COUNTERS
 
 # A block is read once per band. Two ceilings apply, because a pixel cap alone
@@ -181,8 +182,9 @@ def _geom_window(geom_proj, transform, shape) -> Optional[Tuple[int, int, int, i
 
 
 def subset_band(block: SceneBlock, band_key: str, geometry, reference=None,
-                categorical: bool = False):
-    """The read_band contract, served from the block. Returns None if unavailable."""
+                categorical: bool = False, radar: bool = False):
+    """The read_band contract, served from the block. Returns None if unavailable.
+    radar=True: Sentinel-1 VV/VH as linear gamma0, exactly as read_band(radar=True)."""
     if not block.has(band_key):
         return None
     COUNTERS.bump("block_subsets")
@@ -233,7 +235,7 @@ def subset_band(block: SceneBlock, band_key: str, geometry, reference=None,
         if CLOUD_DILATION_PX > 0:
             arr = dilate_scl(arr, native_res_m=block.res[band_key])
     else:
-        arr = to_reflectance(sub, block.item, band_key)
+        arr = band_values(sub, block.item, band_key, radar=radar)
         arr[~inside] = np.nan
 
     if reference is None:

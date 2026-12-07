@@ -69,7 +69,12 @@ from logger import logger
 # MIN_EPC evidence floor and reports large fields as not_applicable; radar
 # picks the newest covering scene. The scene ledger is keyed on this version,
 # so bumping it makes every scene re-evaluate once under the corrected rules.
-PIPELINE_VERSION = "v3.2"
+# v3.3 (2026-12-07): radar values are now physically correct - VV/VH read as
+# linear gamma0 (no optical 1/10000 scale), no additive EPS in RVI / cross-
+# ratio / dB means, and pass direction + viewing angle recorded on every radar
+# row. Rows with pipeline_version <= v3.2 carry vv_db_mean ~ -49 dB and a low-
+# biased RVI. Optical NDVI/NDMI computation is unchanged.
+PIPELINE_VERSION = "v3.3"
 
 from config import NDVI_IMAGE_BUCKET
 
@@ -722,6 +727,33 @@ def process_land(land: dict, lookback_days: int = None,
 # ---------------------------------------------------------------------------
 # SENTINEL-1 FALLBACK
 # ---------------------------------------------------------------------------
+def _s1_viewing_geometry(item) -> dict:
+    """Pass direction and viewing (incidence) angle of a radar pass, from the
+    STAC item only (v3.3). Backscatter depends on both, so a soil-wetness
+    signal can only compare passes with the same geometry.
+
+    Checked 2026-12-07 on a live Planetary Computer sentinel-1-rtc item: it
+    carries sat:orbit_state but NO incidence-angle property. The angle is
+    taken from the STAC view extension (view:incidence_angle) when an item has
+    it, and is otherwise stored as null - never estimated."""
+    p = getattr(item, "properties", None) or {}
+    state = p.get("sat:orbit_state")
+    angle, source = None, None
+    raw = p.get("view:incidence_angle")
+    if raw is not None:
+        try:
+            v = float(raw)
+            if np.isfinite(v):
+                angle, source = round(v, 3), "view:incidence_angle"
+        except (TypeError, ValueError):
+            pass
+    return {
+        "orbit_state": str(state).lower() if state else None,
+        "incidence_angle_deg": angle,
+        "incidence_angle_source": source,
+    }
+
+
 def _process_s1(land: dict, geom_measured, buffer_applied: bool,
                 geom_conf: str, raw_area_m2: float, report: dict,
                 measured_area_m2: float = None, ledger: Optional[Dict[str, list]] = None,
@@ -767,17 +799,20 @@ def _process_s1(land: dict, geom_measured, buffer_applied: bool,
         # (subset_band reproduces read_band exactly), else per-parcel.
         s1_block = s1_block_for(item) if s1_block_for is not None else None
 
+        # radar=True: VV/VH are linear gamma0, never optical reflectance
+        # (v3.3 radar-gamma0 fix; same read, only the value conversion differs).
         def _s1_band(bk, reference=None):
             if s1_block is not None:
                 try:
-                    got = subset_band(s1_block, bk, geom_measured, reference=reference)
+                    got = subset_band(s1_block, bk, geom_measured, reference=reference,
+                                      radar=True)
                     if got is not None:
                         return got
                 except Exception as exc:
                     COUNTERS.bump("block_subset_errors")
                     logger.warning(f"S1 block subset failed band={bk}: {type(exc).__name__}: {exc}")
                 COUNTERS.bump("block_fallback_reads")
-            return read_band(item, bk, geom_measured, reference=reference)
+            return read_band(item, bk, geom_measured, reference=reference, radar=True)
 
         vv, ref_transform, ref_crs, coverage = _s1_band(assets["vv"])
         ref = (vv.shape, ref_transform, ref_crs, coverage)
@@ -860,6 +895,7 @@ def _process_s1(land: dict, geom_measured, buffer_applied: bool,
                 "index": "RVI = 4*VH/(VV+VH), linear gamma0, range [0,2]",
                 "vv_db_mean": res.get("vv_db_mean"),
                 "vh_db_mean": res.get("vh_db_mean"),
+                "viewing_geometry": _s1_viewing_geometry(item),
                 "evidence": {
                     "spatial_stat_method": SPATIAL_STAT_METHOD,
                     "effective_pixel_count": round(epc_valid, 4),
