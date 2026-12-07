@@ -40,7 +40,7 @@ from resource_budget import RASTER_CACHE, COUNTERS
 from raster_utils import resolve_geometry
 from config import BLOCK_SPAN_M, TILE_BATCH_READS, TILE_WORKERS, BLOCK_MAX_LANDS, INCREMENTAL_SCENES, IMAGE_UPLOAD_WORKERS
 from phenology import classify_trend
-from config import TILE_WORKERS, LOOKBACK_DAYS, BACKFILL_DAYS, TEMPORAL_LOOKBACK_DAYS
+from config import TILE_WORKERS, LOOKBACK_DAYS, BACKFILL_DAYS, TEMPORAL_LOOKBACK_DAYS, S1_LOOKBACK_DAYS
 from logger import logger
 
 
@@ -490,7 +490,9 @@ def handle_block(block_lands: List[dict], block_geom, scenes, lookback: int,
         if "pairs" not in s1_cache:
             from sentinel_search import search_s1
             try:
-                s1_cache["pairs"] = search_s1(block_geom) if block_geom is not None else None
+                # backfill widens radar too (2026-12-07: it widened optical only)
+                s1_cache["pairs"] = (search_s1(block_geom, days=max(lookback, S1_LOOKBACK_DAYS))
+                                     if block_geom is not None else None)
             except Exception as exc:
                 logger.warning(f"block S1 search failed: {type(exc).__name__}: {exc}")
                 s1_cache["pairs"] = None

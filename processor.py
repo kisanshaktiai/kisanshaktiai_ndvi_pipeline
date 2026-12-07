@@ -55,7 +55,7 @@ from zone_stats import compute_zones
 from tile_reader import subset_band, geometry_fingerprint
 from resource_budget import RASTER_CACHE, COUNTERS
 from config import (
-    S1_MODE,
+    S1_MODE, S1_LOOKBACK_DAYS,
     FIELD_BUFFER_M, NDVI_DECIMALS, ENABLE_S1_FALLBACK, NDVI_HISTOGRAM_BINS,
     QUALITY_SATURATION_PIXELS, MICRO_LAND_ACRES, MICRO_LAND_FACTOR,
     GEOMETRY_CONFIDENCE_FACTOR, PIXEL_AREA_M2, PIXEL_COUNT_TOLERANCE,
@@ -688,14 +688,19 @@ def process_land(land: dict, lookback_days: int = None,
         logger.info(f"Land {land['id']}: optical 0/{len(items)} accepted | reasons={reasons}"
                     + (f" | mean_field_cloud={sum(cf)/len(cf):.0%}" if cf else ""))
 
+    # Radar search window: the normal S1 window, widened to the run's lookback
+    # for a backfill (2026-12-07: --backfill widened only the optical search,
+    # so old radar passes could never be re-measured).
+    s1_days = max(int(lookback_days), S1_LOOKBACK_DAYS) if lookback_days else None
+
     if S1_MODE == "always" and ENABLE_S1_FALLBACK:
-        # Radar is a signal of its own, not only a stand-in for optical: the
-        # newest pass is measured for EVERY land (the ledger skips it once
-        # measured), so a field under monsoon cloud still gets fresh evidence.
-        # Radar rejections are attached to the radar row as before.
+        # Radar is a signal of its own, not only a stand-in for optical: every
+        # pass in the window is measured for EVERY land (the ledger skips each
+        # one once measured), so a field under monsoon cloud still gets fresh
+        # evidence. Radar rejections are attached to the radar rows as before.
         s1_rows = _process_s1(land, geom_meas, buffer_applied, geom_conf, raw_area_m2,
                               report, measured_area_m2, ledger=ledger, s1_search=s1_search,
-                              s1_block_for=s1_block_for) or []
+                              s1_block_for=s1_block_for, s1_days=s1_days) or []
         for row in s1_rows:
             row.setdefault("metadata", {})["optical_rejects"] = rejects[:6]
         return list(rows) + list(s1_rows), report
@@ -718,7 +723,7 @@ def process_land(land: dict, lookback_days: int = None,
     logger.info(f"Land {land['id']}: no usable optical data, trying Sentinel-1")
     s1 = _process_s1(land, geom_meas, buffer_applied, geom_conf, raw_area_m2,
                      report, measured_area_m2, ledger=ledger, s1_search=s1_search,
-                     s1_block_for=s1_block_for)
+                     s1_block_for=s1_block_for, s1_days=s1_days)
     for row in s1:
         row.setdefault("metadata", {})["optical_rejects"] = rejects[:6]
     return s1, report
@@ -757,10 +762,11 @@ def _s1_viewing_geometry(item) -> dict:
 def _process_s1(land: dict, geom_measured, buffer_applied: bool,
                 geom_conf: str, raw_area_m2: float, report: dict,
                 measured_area_m2: float = None, ledger: Optional[Dict[str, list]] = None,
-                s1_search=None, s1_block_for=None) -> List[dict]:
+                s1_search=None, s1_block_for=None, s1_days: int = None) -> List[dict]:
     # s1_search: one radar search shared by the whole read-block (main.py),
     # newest first. Keep only scenes whose footprint covers THIS field, so a
     # block-level search never hands a field a scene that does not contain it.
+    # s1_days: radar search window for this field's own search (None = default).
     block_pairs = s1_search() if s1_search is not None else None
     if block_pairs is not None:
         from shapely.geometry import shape as _shape
@@ -773,22 +779,65 @@ def _process_s1(land: dict, geom_measured, buffer_applied: bool,
                 pairs.append((coll, it))           # no usable footprint: keep, never drop data
     else:
         # no shared search, or it failed: this field's own search, as before
-        pairs = search_s1(geom_measured)
+        pairs = search_s1(geom_measured, days=s1_days)
     if not pairs:
         return []
 
-    collection, item = pairs[0]
-    meta = acquisition_meta(item)
-
-    # Incremental: this radar scene was already measured for this boundary on
-    # an earlier night -> nothing new; do not re-read VV/VH.
+    # EVERY pass in the window (2026-12-07). Until now only pairs[0] - the
+    # newest pass - was measured, so each land had 2-8 radar readings since
+    # August and an old pass could never be re-measured. A soil-wetness
+    # time series needs every pass; one row per physical pass, newest first.
+    rows = []
     fp = report.get("geometry_fingerprint")
-    known = [o for f, o in (ledger or {}).get(meta["scene_id"], []) if f == fp] if fp else []
-    if known:
-        report["scenes_skipped_known"] = int(report.get("scenes_skipped_known") or 0) + 1
-        if "accepted" in known:
-            report["prior_accepted_in_window"] = True
-        return []
+    for collection, item in _dedupe_s1_passes(pairs, geom_measured):
+        meta = acquisition_meta(item)
+
+        # Incremental: this radar scene was already measured for this boundary
+        # on an earlier night -> nothing new; do not re-read VV/VH.
+        known = [o for f, o in (ledger or {}).get(meta["scene_id"], []) if f == fp] if fp else []
+        if known:
+            report["scenes_skipped_known"] = int(report.get("scenes_skipped_known") or 0) + 1
+            if "accepted" in known:
+                report["prior_accepted_in_window"] = True
+            continue
+        rows.extend(_measure_s1_pass(land, geom_measured, buffer_applied, geom_conf, raw_area_m2,
+                                     report, measured_area_m2, collection, item, meta,
+                                     s1_block_for=s1_block_for))
+    return rows
+
+
+def _dedupe_s1_passes(pairs, field_geom):
+    """One radar pass can reach a field in two overlapping slices of the same
+    datatake (different scene ids, same date and orbit). Keep ONE per
+    (acquisition date, relative orbit, platform), preferring the slice whose
+    footprint contains the whole field, then the larger intersection - the
+    same rule as the optical tile-overlap dedupe (F-5). Order is kept."""
+    groups, order = {}, []
+    for coll, it in pairs:
+        m = acquisition_meta(it)
+        key = (m["acquisition_date"], m["relative_orbit"], m["platform"])
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append((coll, it))
+
+    def score(pair):
+        try:
+            g = shape(pair[1].geometry)
+            if g.contains(field_geom):
+                return 2.0 + g.intersection(field_geom).area
+            return g.intersection(field_geom).area
+        except Exception:
+            return 0.0
+
+    return [groups[k][0] if len(groups[k]) == 1 else max(groups[k], key=score) for k in order]
+
+
+def _measure_s1_pass(land: dict, geom_measured, buffer_applied: bool, geom_conf: str,
+                     raw_area_m2: float, report: dict, measured_area_m2: float,
+                     collection: str, item, meta: dict, s1_block_for=None) -> List[dict]:
+    """Measure ONE radar pass over one field -> [row] or []. A failure here
+    is recorded in report['scene_errors'] and never loses the other passes."""
     report.setdefault("s1_rejects", [])
     _t0 = time.time()
 
